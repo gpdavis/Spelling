@@ -199,7 +199,17 @@
     resultsMascot.classList.add("hidden");
     resultsCelebrationVideo.classList.remove("hidden");
     resultsCelebrationVideo.src = mascotCelebrationSrc(level);
-    resultsCelebrationVideo.play().catch(() => {});
+    // This fires from showResults(), which itself runs off a setTimeout after
+    // the last answer — not a direct, synchronous user gesture. Autoplay
+    // policies (Safari especially, but Chrome too) can silently block an
+    // unmuted play() in that case. Muted autoplay is always allowed, and
+    // unmuting *after* playback has actually started isn't re-blocked, so
+    // starting muted and unmuting on success gets the sound back without
+    // tripping the policy.
+    resultsCelebrationVideo.muted = true;
+    resultsCelebrationVideo.play()
+      .then(() => { resultsCelebrationVideo.muted = false; })
+      .catch((err) => console.warn("[celebration] video play() was blocked even muted:", err));
   }
 
   function playResultsAnimation(level) {
@@ -1651,22 +1661,35 @@
 
   let pendingRepeat = null;
 
-  function cancelSpeech() {
-    if (pendingRepeat) { clearTimeout(pendingRepeat); pendingRepeat = null; }
-    if ("speechSynthesis" in window) window.speechSynthesis.cancel();
-  }
-
   function makeUtterance(text, rate) {
     const u = new SpeechSynthesisUtterance(text);
     u.rate = rate;
     u.pitch = 1.0;
     u.lang = "en-US";
+    u.onerror = (e) => console.warn(`[speech] utterance for "${text}" errored:`, e.error || e);
     return u;
+  }
+
+  // Chrome and Safari both drop a speak() call made in the same tick as a
+  // cancel() of an utterance that's still in progress — the cancellation
+  // hasn't actually taken effect internally yet, so the new utterance is
+  // silently discarded instead of queued. So: only cancel (and give the
+  // engine a beat to catch up) when something is actually still talking;
+  // otherwise speak straight away.
+  function queueSpeech(utterance) {
+    if (!("speechSynthesis" in window)) return;
+    const synth = window.speechSynthesis;
+    if (pendingRepeat) { clearTimeout(pendingRepeat); pendingRepeat = null; }
+    if (synth.speaking || synth.pending) {
+      synth.cancel();
+      setTimeout(() => synth.speak(utterance), 50);
+    } else {
+      synth.speak(utterance);
+    }
   }
 
   function speakWord(word) {
     if (!("speechSynthesis" in window)) return;
-    cancelSpeech();
     const text = String(word).trim();
     const letters = text.replace(/[^a-zA-Z]/g, "").length;
     const isShort = letters > 0 && letters <= SHORT_WORD_MAX_LETTERS;
@@ -1677,17 +1700,16 @@
       u1.onend = () => {
         pendingRepeat = setTimeout(() => {
           pendingRepeat = null;
-          window.speechSynthesis.speak(makeUtterance(text, rate));
+          queueSpeech(makeUtterance(text, rate));
         }, REPEAT_GAP_MS);
       };
     }
-    window.speechSynthesis.speak(u1);
+    queueSpeech(u1);
   }
 
   function speakSentence(sentence) {
     if (!("speechSynthesis" in window)) return;
-    cancelSpeech();
-    window.speechSynthesis.speak(makeUtterance(String(sentence), SENTENCE_RATE));
+    queueSpeech(makeUtterance(String(sentence), SENTENCE_RATE));
   }
 
   // For homophones (words that sound like another word), say the word, pause,
@@ -1699,7 +1721,6 @@
       return;
     }
     if (!("speechSynthesis" in window)) return;
-    cancelSpeech();
     const text = String(entry.word).trim();
     const letters = text.replace(/[^a-zA-Z]/g, "").length;
     const isShort = letters > 0 && letters <= SHORT_WORD_MAX_LETTERS;
@@ -1709,10 +1730,10 @@
     u1.onend = () => {
       pendingRepeat = setTimeout(() => {
         pendingRepeat = null;
-        window.speechSynthesis.speak(makeUtterance(String(entry.sentence), SENTENCE_RATE));
+        queueSpeech(makeUtterance(String(entry.sentence), SENTENCE_RATE));
       }, REPEAT_GAP_MS);
     };
-    window.speechSynthesis.speak(u1);
+    queueSpeech(u1);
   }
 
   // ---- utils ----
